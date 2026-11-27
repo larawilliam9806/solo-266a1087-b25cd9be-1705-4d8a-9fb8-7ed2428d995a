@@ -121,7 +121,7 @@ LIMIT 1
 """
 
 _LIVE_LINK_BY_ID_SQL = """
-SELECT l.id, l.link_no,
+SELECT l.id, l.link_no, l.a_port_id, l.b_port_id,
        da.asset_no AS a_asset_no, pa.port_name AS a_port_name,
        db.asset_no AS b_asset_no, pb.port_name AS b_port_name
 FROM links l
@@ -222,64 +222,80 @@ def evaluate_endpoint(
     return ep
 
 
+def evaluate_link(
+    live: sqlite3.Connection, bid: int, row: Optional[sqlite3.Row]
+) -> Dict[str, Any]:
+    """评估一条备份链路（备份行已由调用方取出）。"""
+    item: Dict[str, Any] = {
+        "backup_id": bid,
+        "found": row is not None,
+        "link_reasons": [],
+        "reasons": [],
+        "a": None,
+        "b": None,
+        "same_link": None,
+        "id_hint": None,
+        "restorable": False,
+    }
+    if row is None:
+        item["link_reasons"].append(f"备份库中不存在记录号为 #{bid} 的链路。")
+        return item
+
+    item.update(
+        {
+            "link_no": row["link_no"],
+            "cable_type": row["cable_type"],
+            "remark": row["remark"],
+        }
+    )
+    item["a"] = evaluate_endpoint(live, "A", row["a_asset_no"], row["a_port_name"])
+    item["b"] = evaluate_endpoint(live, "B", row["b_asset_no"], row["b_port_name"])
+
+    if item["a"]["key"] == item["b"]["key"]:
+        item["link_reasons"].append(
+            f"链路两端在备份中指向同一个端口 {item['a']['coord']}，不是有效的双端链路。"
+        )
+
+    # 备份记录号在现库是否已被复用（仅作提示，不参与匹配）
+    a_pid = item["a"]["port"]["port_id"] if item["a"]["port"] else None
+    b_pid = item["b"]["port"]["port_id"] if item["b"]["port"] else None
+    same = find_same_link(live, a_pid, b_pid)
+    item["same_link"] = dict(same) if same is not None else None
+
+    hint_row = live.execute(_LIVE_LINK_BY_ID_SQL, (bid,)).fetchone()
+    if hint_row is None:
+        item["id_hint"] = {"kind": "free", "live_link": None}
+    else:
+        is_same_record = bool(same is not None and same["id"] == hint_row["id"])
+        item["id_hint"] = {
+            "kind": "same" if is_same_record else "reused",
+            "live_link": dict(hint_row),
+        }
+
+    finalize_items([item])
+    return item
+
+
 def evaluate_selection(
-    backup: sqlite3.Connection, live: sqlite3.Connection, raw_ids: Iterable[Any]
+    backup: sqlite3.Connection,
+    live: sqlite3.Connection,
+    raw_ids: Iterable[Any],
+    *,
+    check_batch: bool = True,
 ) -> Dict[str, Any]:
     ids = normalize_ids(raw_ids)
-    items: List[Dict[str, Any]] = []
-
-    for bid in ids:
-        row = fetch_backup_link(backup, bid)
-        item: Dict[str, Any] = {
-            "backup_id": bid,
-            "found": row is not None,
-            "link_reasons": [],
-            "reasons": [],
-            "a": None,
-            "b": None,
-            "same_link": None,
-            "id_hint": None,
-            "restorable": False,
-        }
-        if row is None:
-            item["link_reasons"].append(f"备份库中不存在记录号为 #{bid} 的链路。")
-            items.append(item)
-            continue
-
-        item.update(
-            {
-                "link_no": row["link_no"],
-                "cable_type": row["cable_type"],
-                "remark": row["remark"],
-            }
-        )
-        item["a"] = evaluate_endpoint(live, "A", row["a_asset_no"], row["a_port_name"])
-        item["b"] = evaluate_endpoint(live, "B", row["b_asset_no"], row["b_port_name"])
-
-        if item["a"]["key"] == item["b"]["key"]:
-            item["link_reasons"].append(
-                f"链路两端在备份中指向同一个端口 {item['a']['coord']}，不是有效的双端链路。"
-            )
-
-        # 备份记录号在现库是否已被复用（仅作提示，不参与匹配）
-        a_pid = item["a"]["port"]["port_id"] if item["a"]["port"] else None
-        b_pid = item["b"]["port"]["port_id"] if item["b"]["port"] else None
-        same = find_same_link(live, a_pid, b_pid)
-        item["same_link"] = dict(same) if same is not None else None
-
-        hint_row = live.execute(_LIVE_LINK_BY_ID_SQL, (bid,)).fetchone()
-        if hint_row is None:
-            item["id_hint"] = {"kind": "free", "live_link": None}
-        else:
-            is_same_record = bool(same is not None and same["id"] == hint_row["id"])
-            item["id_hint"] = {
-                "kind": "same" if is_same_record else "reused",
-                "live_link": dict(hint_row),
-            }
-
-        items.append(item)
+    items = [evaluate_link(live, bid, fetch_backup_link(backup, bid)) for bid in ids]
 
     # 同一次勾选内部不得重复占用同一端口
+    finalize_items(items)
+    if check_batch:
+        apply_batch_duplicate_check(items)
+    all_restorable = bool(items) and all(it["restorable"] for it in items)
+    return {"ids": ids, "items": items, "all_restorable": all_restorable}
+
+
+def apply_batch_duplicate_check(items: List[Dict[str, Any]]) -> None:
+    """同一次勾选内部不得重复占用同一端口（跨备份链路）。"""
     owners: Dict[str, List[Dict[str, Any]]] = {}
     for item in items:
         if not item["found"]:
@@ -300,10 +316,7 @@ def evaluate_selection(
                 f"端口 {coord_text} 同时被本次勾选的备份链路 {ids_str} 使用；"
                 f"与 {others} 冲突，同一端口不能补回两条链路。"
             )
-
     finalize_items(items)
-    all_restorable = bool(items) and all(it["restorable"] for it in items)
-    return {"ids": ids, "items": items, "all_restorable": all_restorable}
 
 
 def finalize_items(items: List[Dict[str, Any]]) -> None:

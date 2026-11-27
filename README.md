@@ -58,6 +58,24 @@ python -m pytest tests/ -q
 
 顶部“重置演示数据”可随时把两份库恢复到初始场景（JSON API 为 `POST /api/demo/reseed`）。
 
+### 恢复列表的增量核对
+
+恢复页 `/` 与 `/api/backup/links` 共用一份按 (现库, 备份库) 缓存的核对结果：
+
+- **首次加载**完整核对一遍全部备份链路；之后每次请求只依据现库的变更日志
+  （`change_log`，由触发器在现库写入时记录受影响的端口号 / 链路号）重算
+  **受影响的备份行**，未涉及的备份行直接复用缓存，不再逐条到现库核对。
+- 定位受影响备份行走内存里的“资产号+端口名 → 备份链路”索引与端口号索引，
+  **无需扫描整库**。
+- 现库增删链路会同时更新相关端口的占用状态与**同号提示**（即使同名链路接在
+  别处也会更新）；端口备注等字段改动会直接反映到接口返回的列表。
+- 每个请求对现库开启只读快照事务：**列表、同号提示与统计都取自同一份已提交
+  状态**，并纳入请求开始前已提交的改动；WAL + `busy_timeout` 让生成列表期间
+  现库仍可照常提交改线。
+- 更换备份库或重置演示数据会改变库的实例标识（`meta.instance_id`），下次读取
+  自动按新库重新完整核对。
+- 预览、勾选与整批确认的语义不变，仍按原流程工作。
+
 ## 内置演示场景
 
 | 备份记录 | 两端坐标 | 设计好的情形 |
@@ -82,6 +100,7 @@ python -m pytest tests/ -q
   5. 全部通过才插入全部 links 并 `COMMIT`，否则 `ROLLBACK`。
 - `busy_timeout=30s` 让并发确认 / 现库写入排队；写事务串行，两个竞争批次至多一个成功。
 - 数据库还装有跨 A/B 端的占用触发器作为最后防线，即使绕过应用直接写 SQLite 也不能把同一端口放进两条链路。
+- 恢复列表以只读快照事务读取，与现库写入并行（WAL）；变更日志保证增量核对不遗漏任何已提交改动。
 
 ## JSON API（语义与页面一致）
 
@@ -121,14 +140,17 @@ token 无效 / 过期返回 `400`。
 .
 ├── app/
 │   ├── __init__.py      # Flask 工厂、健康检查、错误页
-│   ├── db.py            # SQLite 连接、schema、占用触发器
+│   ├── db.py            # SQLite 连接、schema、占用触发器、变更日志
 │   ├── core.py          # 匹配 / 预览快照 / 原子确认 / 现库写入
+│   ├── listing.py       # 恢复列表的增量核对缓存
 │   ├── tokens.py        # 预览快照签名 token
 │   ├── routes.py        # HTML 路由 + JSON API
 │   ├── seed.py          # 演示数据（python -m app.seed）
 │   ├── templates/       # base/recovery/preview/result/live/error
 │   └── static/style.css
-├── tests/test_recovery.py
+├── tests/
+│   ├── test_recovery.py
+│   └── test_listing_cache.py
 ├── data/                # backup.db / live.db（运行时生成，compose 卷挂载）
 ├── Dockerfile
 ├── docker-compose.yml

@@ -12,7 +12,7 @@ from flask import (
     url_for,
 )
 
-from . import core
+from . import core, listing
 from .tokens import dump_token, load_token, make_serializer
 
 bp = Blueprint("web", __name__)
@@ -26,6 +26,11 @@ def _paths():
     return current_app.config["LIVE_DB"], current_app.config["BACKUP_DB"]
 
 
+def _recovery_listing():
+    """按现库同一份已提交状态生成备份链路列表（增量核对，缓存复用）。"""
+    return listing.get_listing(*_paths())
+
+
 # ===========================================================================
 # 恢复工作流（HTML）
 # ===========================================================================
@@ -33,12 +38,7 @@ def _paths():
 @bp.get("/recovery")
 @bp.get("/restore")
 def recovery_index():
-    backup, live = _dbs()
-    rows = backup.execute(
-        "SELECT id FROM links ORDER BY id"
-    ).fetchall()
-    all_ids = [r["id"] for r in rows]
-    evaluation = core.evaluate_selection(backup, live, all_ids)
+    evaluation = _recovery_listing()
 
     show = request.args.get("show", "deleted")
     items = evaluation["items"]
@@ -260,10 +260,10 @@ def demo_reseed():
 # ===========================================================================
 @bp.get("/api/backup/links")
 def api_backup_links():
-    backup, live = _dbs()
-    ids = [r["id"] for r in backup.execute("SELECT id FROM links ORDER BY id")]
-    evaluation = core.evaluate_selection(backup, live, ids)
-    return jsonify({"ok": True, "total": len(ids), "items": evaluation["items"]})
+    evaluation = _recovery_listing()
+    return jsonify(
+        {"ok": True, "total": len(evaluation["ids"]), "items": evaluation["items"]}
+    )
 
 
 @bp.post("/api/preview")
